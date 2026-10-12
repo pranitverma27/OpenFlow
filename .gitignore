@@ -28,6 +28,7 @@ models/*/model.bin
 models/*/model.safetensors
 models/*/*.bin
 models/*/*.safetensors
+models/tiny/
 
 # Local scratch & benchmark audio recordings
 speech_sample.wav

@@ -9,9 +9,11 @@ class LanguageMode(str, Enum):
     ENGLISH = "en"
     HINDI = "hi"
     HINGLISH = "hinglish"
+    AUTO = "auto"
 
 # Metadata for UI representation
 LANGUAGE_LABELS = {
+    LanguageMode.AUTO.value: "Auto (En/Hgl)",
     LanguageMode.ENGLISH.value: "English",
     LanguageMode.HINDI.value: "Hindi (हिन्दी)",
     LanguageMode.HINGLISH.value: "Hinglish",
@@ -19,6 +21,13 @@ LANGUAGE_LABELS = {
 
 # Transcription profile parameters per mode
 LANGUAGE_PROFILES: Dict[str, Dict[str, Any]] = {
+    LanguageMode.AUTO.value: {
+        "engine": "auto",              # Dynamic Whisper tiny LID routing
+        "lid_en_threshold": 0.55,      # Threshold for routing to faster-whisper tiny.en
+        "lid_probe_max_seconds": 4.0,  # Max seconds of active speech to slice for LID probe
+        "fallback_mode": "hinglish",   # Default to Hinglish on ambiguity or code-switching
+        "description": "Offline automatic detection between English and Hinglish",
+    },
     LanguageMode.ENGLISH.value: {
         "engine": "english",           # Routes to baseline TranscriptionEngine (models/tiny.en)
         "model_id": "tiny.en",
