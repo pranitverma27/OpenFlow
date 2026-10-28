@@ -78,6 +78,18 @@ class AudioRecorder:
             self._frames = []
             return audio
 
+    def get_current_audio_snapshot(self) -> np.ndarray:
+        """Non-destructive read-only snapshot of audio frames recorded so far."""
+        if not self.is_recording:
+            return np.zeros((0,), dtype=np.float32)
+        frames_copy = list(self._frames)
+        if not frames_copy:
+            return np.zeros((0,), dtype=np.float32)
+        try:
+            return np.concatenate(frames_copy, axis=0).flatten()
+        except Exception:
+            return np.zeros((0,), dtype=np.float32)
+
     def get_last_duration(self) -> float:
         """Returns the duration in seconds of the most recent recording session."""
         return getattr(self, "_last_duration", 0.0)
