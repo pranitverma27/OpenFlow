@@ -10,6 +10,7 @@ Attribution & License Notice:
 """
 import os
 import json
+import time
 import threading
 from typing import Optional, Dict, Any, List
 import numpy as np
@@ -156,23 +157,9 @@ class ShrutiTranscriptionEngine:
                     return ids[:start + k]
         return ids
 
-    def _transcribe_window(self, wav: np.ndarray, language: Optional[str] = None, beams: int = 5,
-                           tok_per_s: float = 12.0, length_norm: bool = True, loops: str = "cut") -> Dict[str, Any]:
+    def _decode_tokens(self, cross: np.ndarray, st: Dict[str, np.ndarray], lg: np.ndarray,
+                       cap: int, beams: int = 5, length_norm: bool = True, loops: str = "cut") -> str:
         tidy = self._cut_loops if loops == "cut" else (lambda ids: ids)
-        cross = self._encode(wav)
-        cap = int(min(self.cfg["max_tokens"] - 2, len(wav) / RATE * tok_per_s + 8))
-        st = self._init_state(1)
-
-        if language is None:
-            lg, st = self._step(np.array([[self.bos]], np.int64), cross, st)
-            detected = max(self.languages, key=lambda lang: lg[0, self.tags[lang]])
-            lg, st = self._step(np.array([[self.tags[detected]]], np.int64), cross, st)
-            language = detected
-        else:
-            lg, st = self._step(np.array([[self.bos, self.tags[language]]], np.int64), cross, st)
-
-        lg[:, self.text_id:] = -np.inf
-
         if beams <= 1:
             ids = []
             for _ in range(cap):
@@ -183,7 +170,7 @@ class ShrutiTranscriptionEngine:
                 lg, st = self._step(np.array([[k]], np.int64), cross, st)
                 lg[:, self.text_id:] = -np.inf
             ids = tidy(ids)
-            return {"text": self._detok(ids), "language": language, "tokens": ids}
+            return self._detok(ids)
 
         # 5-beam search
         norm = (lambda sc, s: sc / (len(s) + 1)) if length_norm else (lambda sc, s: sc)
@@ -231,11 +218,29 @@ class ShrutiTranscriptionEngine:
 
         all_candidates = finished + [(sc, s) for sc, s in zip(scores, seqs)]
         if not all_candidates:
-            return {"text": "", "language": language, "tokens": []}
+            return ""
 
         best_tokens = max(all_candidates, key=lambda item: norm(item[0], item[1]))[1]
         best_tokens = tidy(best_tokens)
-        return {"text": self._detok(best_tokens), "language": language, "tokens": best_tokens}
+        return self._detok(best_tokens)
+
+    def _transcribe_window(self, wav: np.ndarray, language: Optional[str] = None, beams: int = 5,
+                           tok_per_s: float = 12.0, length_norm: bool = True, loops: str = "cut") -> Dict[str, Any]:
+        cross = self._encode(wav)
+        cap = int(min(self.cfg["max_tokens"] - 2, len(wav) / RATE * tok_per_s + 8))
+        st = self._init_state(1)
+
+        if language is None:
+            lg, st = self._step(np.array([[self.bos]], np.int64), cross, st)
+            detected = max(self.languages, key=lambda lang: lg[0, self.tags[lang]])
+            lg, st = self._step(np.array([[self.tags[detected]]], np.int64), cross, st)
+            language = detected
+        else:
+            lg, st = self._step(np.array([[self.bos, self.tags[language]]], np.int64), cross, st)
+
+        lg[:, self.text_id:] = -np.inf
+        text = self._decode_tokens(cross, st, lg, cap, beams=beams, length_norm=length_norm, loops=loops)
+        return {"text": text, "language": language}
 
     def transcribe(self, audio_data: np.ndarray, language: Optional[str] = "hi", beams: int = 5, window_s: float = 30.0) -> str:
         """
