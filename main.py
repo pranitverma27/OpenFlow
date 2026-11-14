@@ -86,6 +86,7 @@ from engine_transliterate import transliterate_to_hinglish
 from engine_corrections import apply_corrections
 from engine_injector import insert_text
 from engine_hotkey import GlobalHotkeyManager
+from engine_lid import LanguageDetector
 from language_config import LanguageMode, get_language_profile
 from utils_paths import get_asset_path
 from utils_logger import log_info, log_warning, log_error
@@ -123,12 +124,13 @@ class OpenFlowBridge:
         return self._api.get_language_mode()
 
     def set_language_mode(self, mode: str):
-        """Switch dictation mode between 'en', 'hi', and 'hinglish'."""
+        """Switch dictation mode between 'auto', 'en', 'hi', and 'hinglish'."""
         return self._api.set_language_mode(mode)
 
     def get_available_languages(self):
         """Return metadata for available dictation languages."""
         return [
+            {"id": "auto", "name": "Auto (En/Hgl)", "badge": "Acoustic LID"},
             {"id": "en", "name": "English", "badge": "tiny.en"},
             {"id": "hi", "name": "Hindi (हिन्दी)", "badge": "Shruti Devanagari"},
             {"id": "hinglish", "name": "Hinglish", "badge": "Shruti Roman"},
@@ -149,7 +151,8 @@ class OpenFlowAPI:
         self.recorder = AudioRecorder(sample_rate=16000, level_callback=self.overlay.update_audio_level)
         self.transcriber_en = TranscriptionEngine(model_size="tiny.en")
         self.transcriber_shruti = ShrutiTranscriptionEngine()
-        self._current_mode = LanguageMode.ENGLISH.value
+        self.detector = LanguageDetector()
+        self._current_mode = LanguageMode.AUTO.value
         self._window = None
         self.is_processing = False
         self.history = []
@@ -158,14 +161,31 @@ class OpenFlowAPI:
         self._active_session_mode = self._current_mode
         self._lock = threading.Lock()
         self.hotkey_manager = None
+        self._recording_session_id = 0
+        self._bg_probe_state = None
         
-        # Preload the default English Whisper model in background
+        # Preload Auto-mode models (tiny.en, Whisper tiny LID, and Shruti) in background
         threading.Thread(target=self._preload_default_model, daemon=True).start()
 
     def _preload_default_model(self):
-        log_info("[OpenFlow] Preloading default English whisper model in background...")
-        self.transcriber_en.load()
-        log_info("[OpenFlow] English whisper model loaded and ready.")
+        log_info("[OpenFlow] Preloading Auto-mode models in background (tiny.en, Whisper tiny LID, Shruti)...")
+        try:
+            self.transcriber_en.load()
+            log_info("[OpenFlow] English whisper model loaded and ready.")
+        except Exception as e:
+            log_error("[OpenFlow] Failed to preload English whisper model", e)
+
+        try:
+            if not self.detector.is_loaded():
+                self.detector.preload()
+        except Exception as e:
+            log_error("[OpenFlow] Failed to preload Whisper tiny LID model", e)
+
+        try:
+            if not self.transcriber_shruti.is_loaded():
+                self.transcriber_shruti.load()
+        except Exception as e:
+            log_error("[OpenFlow] Failed to preload Shruti model", e)
 
     def is_hotkey_active(self) -> bool:
         return self.hotkey_manager is not None and self.hotkey_manager.is_registered
@@ -175,12 +195,16 @@ class OpenFlowAPI:
 
     def set_language_mode(self, mode: str) -> bool:
         with self._lock:
-            if mode in (LanguageMode.ENGLISH.value, LanguageMode.HINDI.value, LanguageMode.HINGLISH.value):
+            if mode in (LanguageMode.AUTO.value, LanguageMode.ENGLISH.value,
+                        LanguageMode.HINDI.value, LanguageMode.HINGLISH.value):
                 self._current_mode = mode
                 log_info(f"[OpenFlow] Active language mode switched to: {mode}")
-                # Preload Shruti in background if switching to Hindi or Hinglish
-                if mode in (LanguageMode.HINDI.value, LanguageMode.HINGLISH.value) and not self.transcriber_shruti.is_loaded():
+                # Preload Shruti in background if switching to Auto, Hindi, or Hinglish
+                if mode in (LanguageMode.AUTO.value, LanguageMode.HINDI.value, LanguageMode.HINGLISH.value) and not self.transcriber_shruti.is_loaded():
                     threading.Thread(target=self.transcriber_shruti.load, daemon=True).start()
+                # Preload Whisper tiny LID model in background when switching to Auto
+                if mode == LanguageMode.AUTO.value and not self.detector.is_loaded():
+                    threading.Thread(target=self.detector.preload, daemon=True).start()
                 return True
             return False
 
@@ -204,6 +228,12 @@ class OpenFlowAPI:
             if not self.recorder.is_recording:
                 # Freeze current language mode for this entire recording session
                 self._active_session_mode = self._current_mode
+                self._recording_session_id += 1
+                session_id = self._recording_session_id
+                if self._bg_probe_state is not None:
+                    self._bg_probe_state["cancel_ev"].set()
+                    self._bg_probe_state = None
+
                 log_info(f"[OpenFlow] Starting dictation recording (SessionMode={self._active_session_mode})...")
                 # Capture current foreground window before starting dictation
                 try:
@@ -219,6 +249,21 @@ class OpenFlowAPI:
                     self.overlay.show_listening(target_hwnd=self._target_hwnd)
                     self._evaluate_js("window.onRecordingStarted && window.onRecordingStarted();")
                     log_info(f"[OpenFlow] Recording active (target_hwnd={self._target_hwnd}, Mode={self._active_session_mode})")
+
+                    if self._active_session_mode == LanguageMode.AUTO.value:
+                        bg_state = {
+                            "session_id": session_id,
+                            "cancel_ev": threading.Event(),
+                            "started_ev": threading.Event(),
+                            "done_ev": threading.Event(),
+                            "result": None,
+                        }
+                        self._bg_probe_state = bg_state
+                        threading.Thread(
+                            target=self._run_background_lid_probe,
+                            args=(bg_state,),
+                            daemon=True,
+                        ).start()
                 except Exception as e:
                     log_error("[OpenFlow] Failed to start microphone", e)
                     self.overlay.show_error("⚠ Mic Error")
@@ -234,18 +279,66 @@ class OpenFlowAPI:
                 rec_duration = self.recorder.get_last_duration()
                 target_hwnd = self._target_hwnd
                 session_mode = self._active_session_mode
+                bg_state = self._bg_probe_state
+                self._bg_probe_state = None
+                if bg_state is not None:
+                    bg_state["cancel_ev"].set()
                 self.overlay.show_transcribing()
                 self._evaluate_js("window.onProcessingStarted && window.onProcessingStarted();")
                 
                 # Run transcription in worker thread with timing context
                 threading.Thread(
                     target=self._process_audio,
-                    args=(audio_data, t_stop_initiated, t_audio_fin, rec_duration, target_hwnd, session_mode),
+                    args=(audio_data, t_stop_initiated, t_audio_fin, rec_duration, target_hwnd, session_mode, bg_state),
                     daemon=True
                 ).start()
 
+    def _run_background_lid_probe(self, bg_state: dict):
+        """
+        Watches active recording audio and runs Whisper tiny LID once >= 3.5s of active
+        speech has been captured, hiding probe latency behind ongoing speech.
+        """
+        cancel_ev = bg_state["cancel_ev"]
+        min_active_samples = int(3.5 * 16000)
+
+        while not cancel_ev.is_set() and self.recorder.is_recording:
+            snapshot = self.recorder.get_current_audio_snapshot()
+            if len(snapshot) >= min_active_samples:
+                active = self.detector._trim_leading_silence(snapshot)
+                if len(active) >= min_active_samples:
+                    bg_state["started_ev"].set()
+                    try:
+                        decision = self.detector.detect_language(snapshot)
+                        if bg_state["session_id"] == self._recording_session_id:
+                            bg_state["result"] = decision
+                    except Exception as e:
+                        log_warning(f"[OpenFlow Auto-LID] Background probe error: {e}")
+                    finally:
+                        bg_state["done_ev"].set()
+                    return
+            cancel_ev.wait(0.15)
+
+    def _resolve_auto_lid(self, audio_data, bg_probe_state: dict = None):
+        """
+        Resolves Auto-LID decision, reusing background mid-recording probe if started/done,
+        or falling back to synchronous detect_language() for short (< 3.5s) recordings.
+        Returns (LIDDecision, bg_probe_used, post_record_lid_wait_ms).
+        """
+        t_wait_start = time.perf_counter()
+        if bg_probe_state is not None and bg_probe_state["started_ev"].is_set():
+            if not bg_probe_state["done_ev"].is_set():
+                bg_probe_state["done_ev"].wait(timeout=15.0)
+            if bg_probe_state["result"] is not None:
+                wait_ms = (time.perf_counter() - t_wait_start) * 1000.0
+                return bg_probe_state["result"], True, wait_ms
+
+        decision = self.detector.detect_language(audio_data)
+        wait_ms = (time.perf_counter() - t_wait_start) * 1000.0
+        return decision, False, wait_ms
+
     def _process_audio(self, audio_data, t_stop: float = 0.0, t_audio_fin: float = 0.0,
-                       rec_duration: float = 0.0, target_hwnd: int = 0, mode: str = "en"):
+                       rec_duration: float = 0.0, target_hwnd: int = 0, mode: str = "en",
+                       bg_probe_state: dict = None):
         try:
             if audio_data is None or len(audio_data) == 0:
                 log_warning("[OpenFlow] No audio frames captured, skipping transcription.")
@@ -260,7 +353,26 @@ class OpenFlowAPI:
 
             log_info(f"[OpenFlow STT Dispatch] Mode='{mode}' | Engine='{engine_type}' | AudioLength={len(audio_data)/16000:.2f}s")
 
-            if engine_type == "english":
+            should_transliterate = profile.get("transliterate", False)
+
+            if engine_type == "auto":
+                # Auto Detect mode: reuse background mid-recording probe if available, else probe synchronously
+                lid_decision, bg_probe_used, post_record_lid_wait_ms = self._resolve_auto_lid(
+                    audio_data, bg_probe_state=bg_probe_state
+                )
+                log_info(
+                    f"[OpenFlow Auto Routing] Selected Mode='{lid_decision.routed_mode}' "
+                    f"(detected_lang='{lid_decision.detected_lang}', prob={lid_decision.prob*100:.1f}%, "
+                    f"bg_probe_used={bg_probe_used}, wait={post_record_lid_wait_ms:.1f}ms)"
+                )
+
+                if lid_decision.routed_mode == "en":
+                    raw_text = self.transcriber_en.transcribe(audio_data, language="en")
+                    should_transliterate = False
+                else:
+                    raw_text = self.transcriber_shruti.transcribe(audio_data, language=None, beams=5)
+                    should_transliterate = True
+            elif engine_type == "english":
                 # Mode 1: English (faster-whisper tiny.en)
                 raw_text = self.transcriber_en.transcribe(audio_data, language="en")
             elif engine_type == "shruti":
@@ -277,8 +389,24 @@ class OpenFlowAPI:
             t_stt_end = time.perf_counter()
             stt_duration = t_stt_end - t_stt_start
 
+            # Detailed latency logging for Auto-LID
+            if engine_type == "auto":
+                total_ms = stt_duration * 1000.0
+                actual_audio_sec = rec_duration if rec_duration > 0 else lid_decision.audio_sec
+                log_info(
+                    f"[OpenFlow Auto-LID Performance] audio_sec={actual_audio_sec:.2f}s | "
+                    f"probed_sec={lid_decision.probed_sec:.2f}s | "
+                    f"probe_ms={lid_decision.probe_ms:.1f}ms | "
+                    f"post_record_lid_wait_ms={post_record_lid_wait_ms:.1f}ms | "
+                    f"bg_probe_used={bg_probe_used} | "
+                    f"detected_lang={lid_decision.detected_lang} | "
+                    f"prob={lid_decision.prob*100:.1f}% | "
+                    f"routed_mode='{lid_decision.routed_mode}' | "
+                    f"total_ms={total_ms:.1f}ms"
+                )
+
             # Step 2: Hinglish Roman transliteration (if configured for the mode)
-            if profile.get("transliterate", False):
+            if should_transliterate:
                 t_trans_start = time.perf_counter()
                 processed_text = transliterate_to_hinglish(raw_text)
                 t_trans_duration = time.perf_counter() - t_trans_start
