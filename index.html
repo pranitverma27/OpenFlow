@@ -435,7 +435,11 @@
   <div class="container">
     <!-- Language Selection Tabs -->
     <div class="language-tabs">
-      <button class="lang-tab active" id="tabEn" onclick="switchLanguage('en')">
+      <button class="lang-tab active" id="tabAuto" onclick="switchLanguage('auto')">
+        <span>Auto</span>
+        <span class="lang-badge">En/Hgl</span>
+      </button>
+      <button class="lang-tab" id="tabEn" onclick="switchLanguage('en')">
         <span>English</span>
         <span class="lang-badge">tiny.en</span>
       </button>
@@ -477,7 +481,7 @@
     <div class="settings-row">
       <div class="setting-item">
         <span class="setting-label">Speech Engine</span>
-        <span class="setting-value" id="engineDisplay"><span class="status-check">●</span> faster-whisper (tiny.en)</span>
+        <span class="setting-value" id="engineDisplay"><span class="status-check">●</span> Auto Detect (English / Hinglish)</span>
       </div>
       <div class="setting-item">
         <span class="setting-label">Global Shortcut</span>
@@ -518,16 +522,24 @@
       }
     }
 
-    let currentLanguage = 'en';
+    let currentLanguage = 'auto';
+    let userExplicitlySelectedMode = false;
 
-    function switchLanguage(lang) {
+    function switchLanguage(lang, isUserAction = true) {
+      if (isUserAction) {
+        userExplicitlySelectedMode = true;
+      }
       currentLanguage = lang;
+      const tabAuto = document.getElementById('tabAuto');
+      if (tabAuto) tabAuto.classList.toggle('active', lang === 'auto');
       document.getElementById('tabEn').classList.toggle('active', lang === 'en');
       document.getElementById('tabHi').classList.toggle('active', lang === 'hi');
       document.getElementById('tabHgl').classList.toggle('active', lang === 'hinglish');
 
       const engineDisplay = document.getElementById('engineDisplay');
-      if (lang === 'en') {
+      if (lang === 'auto') {
+        engineDisplay.innerHTML = '<span class="status-check">●</span> Auto Detect (English / Hinglish)';
+      } else if (lang === 'en') {
         engineDisplay.innerHTML = '<span class="status-check">●</span> faster-whisper (tiny.en)';
       } else if (lang === 'hi') {
         engineDisplay.innerHTML = '<span class="status-check">●</span> Udgam Shruti (Devanagari)';
@@ -552,10 +564,17 @@
 
     // Synchronize initial mode when pywebview bridge is ready
     window.addEventListener('pywebviewready', function() {
+      if (userExplicitlySelectedMode) {
+        // User already selected a mode before bridge was ready; push selection to backend
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.set_language_mode) {
+          window.pywebview.api.set_language_mode(currentLanguage);
+        }
+        return;
+      }
       if (window.pywebview && window.pywebview.api && window.pywebview.api.get_language_mode) {
         window.pywebview.api.get_language_mode().then(function(mode) {
-          if (mode) {
-            switchLanguage(mode);
+          if (mode && !userExplicitlySelectedMode) {
+            switchLanguage(mode, false);
           }
         });
       }
