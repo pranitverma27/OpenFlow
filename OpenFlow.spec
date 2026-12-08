@@ -11,7 +11,9 @@ project_dir = os.path.abspath(SPECPATH)
 # Data files to collect
 datas = [
     (os.path.join(project_dir, 'index.html'), '.'),
+    (os.path.join(project_dir, 'assets', 'openflow.ico'), 'assets'),
     (os.path.join(project_dir, 'models', 'tiny.en'), os.path.join('models', 'tiny.en')),
+    (os.path.join(project_dir, 'models', 'tiny'), os.path.join('models', 'tiny')),
     (os.path.join(project_dir, 'models', 'shruti-hi'), os.path.join('models', 'shruti-hi')),
 ]
 
@@ -62,6 +64,7 @@ hiddenimports = [
     'engine_transliterate',
     'engine_corrections',
     'engine_injector',
+    'engine_lid',
     'language_config',
     'ui_overlay',
     'utils_paths',
@@ -82,7 +85,12 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', 'matplotlib', 'scipy', 'pandas', 'IPython', 'pytest'],
+    excludes=[
+        'tkinter', 'pytest',
+        'torch', 'torchvision', 'torchaudio',
+        'tensorflow', 'tensorboard', 'keras', 'jax',
+        'matplotlib', 'pandas', 'IPython', 'jupyter',
+    ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
@@ -107,6 +115,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=os.path.join(project_dir, 'assets', 'openflow.ico'),
 )
 
 coll = COLLECT(
